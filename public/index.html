@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SAMTRACK – Motorcycle GPS Tracking</title>
+<meta name="theme-color" content="#070d1a">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header id="top">
+  <button id="menuBtn" class="icon-btn" aria-label="Open menu"><i data-icon="menu"></i></button>
+  <div class="brand" title="Logo placeholder – replace with the SAMTRACK logo">
+    <svg viewBox="0 0 32 32" class="logo" aria-hidden="true"><path d="M16 2l12 7v14l-12 7L4 23V9z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 11.5c-1-1.5-2.6-2-4.2-2-2.2 0-3.8 1-3.8 2.8 0 4 8.4 1.8 8.4 6 0 1.9-1.8 3-4.4 3-1.9 0-3.6-.7-4.6-2.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    <b>SAMTRACK</b>
+  </div>
+  <div class="bike-name" id="bikeName">MY BIKE</div>
+  <div class="spacer"></div>
+  <div class="pill" id="gpsPill"><span class="dot"></span><span id="gpsPillText">WAITING</span></div>
+  <div class="hdr-meta"><small>Last updated</small><span id="lastUpdated">--</span></div>
+  <div class="hdr-meta"><small id="dateLine">--</small><span id="clock">--</span></div>
+</header>
+
+<aside id="sidebar">
+  <nav id="nav">
+    <button data-page="overview"><i data-icon="grid"></i>Overview</button>
+    <button data-page="live"><i data-icon="nav"></i>Live Tracking</button>
+    <button data-page="history"><i data-icon="clock"></i>Trip History</button>
+    <button data-page="speed"><i data-icon="gauge"></i>Speed Monitoring</button>
+    <button data-page="geofence"><i data-icon="pin"></i>Geofence</button>
+    <button data-page="alerts"><i data-icon="bell"></i>Alerts <span class="badge" id="alertBadge" hidden>0</span></button>
+    <button data-page="device"><i data-icon="cpu"></i>Device Status</button>
+    <button data-page="settings"><i data-icon="sliders"></i>Settings</button>
+  </nav>
+</aside>
+<div id="scrim"></div>
+
+<main>
+  <div id="banner" class="banner" hidden></div>
+
+  <section class="page" id="page-overview">
+    <div class="cards" id="cards"></div>
+    <div class="map-slot" id="slot-overview"></div>
+  </section>
+
+  <section class="page" id="page-live">
+    <div class="map-slot tall" id="slot-live"></div>
+  </section>
+
+  <section class="page" id="page-history">
+    <div class="panel">
+      <div class="toolbar">
+        <label>From <input type="date" id="hFrom"></label>
+        <label>To <input type="date" id="hTo"></label>
+        <button class="btn" id="hApply">Apply filter</button>
+        <button class="btn ghost" id="hClear">Clear route</button>
+        <button class="btn ghost" id="hExport">Export CSV</button>
+      </div>
+      <p class="note" id="tripNote"></p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Date</th><th>Start</th><th>End</th><th>From</th><th>To</th><th>Distance</th><th>Max</th><th>Avg</th><th>Duration</th><th></th></tr></thead>
+        <tbody id="tripRows"></tbody>
+      </table></div>
+    </div>
+    <div class="map-slot" id="slot-history"></div>
+  </section>
+
+  <section class="page" id="page-speed">
+    <div class="panel speed-panel">
+      <div class="speed-big"><span id="spBig">--</span><small>km/h</small></div>
+      <div class="speed-side">
+        <div id="spState" class="chip">No data</div>
+        <div>Limit <b id="spLimit">--</b> km/h</div>
+        <div>Highest recorded <b id="spMax">--</b> km/h</div>
+        <div>Overspeed events <b id="spCount">0</b></div>
+      </div>
+      <div id="spark" class="spark"></div>
+    </div>
+    <div class="panel">
+      <h2>Overspeed events</h2>
+      <div class="table-wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Description</th></tr></thead><tbody id="overRows"></tbody></table></div>
+    </div>
+  </section>
+
+  <section class="page" id="page-geofence">
+    <div class="panel">
+      <h2>Add geofence</h2>
+      <div class="toolbar">
+        <label>Name <input id="gName" maxlength="40" placeholder="Home"></label>
+        <label>Latitude <input id="gLat" type="number" step="any" placeholder="16.8524"></label>
+        <label>Longitude <input id="gLng" type="number" step="any" placeholder="74.5815"></label>
+        <label>Radius (m) <input id="gRad" type="number" min="5" value="200"></label>
+        <button class="btn" id="gAdd">Add geofence</button>
+        <button class="btn ghost" id="gUse">Use bike location</button>
+      </div>
+      <p class="note">Tip: click the map to fill in latitude and longitude.</p>
+      <div class="table-wrap"><table><thead><tr><th>Name</th><th>Latitude</th><th>Longitude</th><th>Radius</th><th>Bike is</th><th></th></tr></thead><tbody id="fenceRows"></tbody></table></div>
+    </div>
+    <div class="map-slot" id="slot-geofence"></div>
+  </section>
+
+  <section class="page" id="page-alerts">
+    <div class="panel">
+      <h2>Alerts</h2>
+      <div class="table-wrap"><table><thead><tr><th>Type</th><th>Date</th><th>Time</th><th>Description</th><th>Severity</th></tr></thead><tbody id="alertRows"></tbody></table></div>
+    </div>
+  </section>
+
+  <section class="page" id="page-device">
+    <div class="panel">
+      <h2>Device status</h2>
+      <dl class="kv" id="deviceKv"></dl>
+    </div>
+  </section>
+
+  <section class="page" id="page-settings">
+    <div class="panel narrow">
+      <h2>Settings</h2>
+      <label class="field">Motorcycle name <input id="sName" maxlength="30"></label>
+      <label class="field">Speed limit (km/h) <input id="sLimit" type="number" min="5" max="300"></label>
+      <label class="field">Device offline timeout (seconds) <input id="sTimeout" type="number" min="30" max="3600"></label>
+      <label class="field">New trip after a gap of (minutes) <input id="sGap" type="number" min="1" max="720"></label>
+      <button class="btn" id="sSave">Save settings</button>
+      <p class="note" id="sMsg"></p>
+    </div>
+  </section>
+</main>
+
+<!-- The single map lives here and is moved into the active page's map slot. -->
+<div class="map-panel" id="mapPanel">
+  <div class="map-bar">
+    <div class="seg" id="mapType">
+      <button data-type="satellite">Satellite</button>
+      <button data-type="hybrid">Hybrid</button>
+      <button data-type="street">Street</button>
+    </div>
+    <label class="check"><input type="checkbox" id="follow" checked> Auto-follow</label>
+    <button class="icon-btn" id="locateBtn" title="Go to motorcycle" aria-label="Go to motorcycle"><i data-icon="locate"></i></button>
+    <button class="icon-btn" id="fsBtn" title="Full screen" aria-label="Full screen"><i data-icon="expand"></i></button>
+  </div>
+  <div id="map"></div>
+  <div class="coords" id="coords">Lat -- · Lng --</div>
+  <div class="map-msg" id="mapMsg" hidden></div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script src="js/app.js"></script>
+</body>
+</html>

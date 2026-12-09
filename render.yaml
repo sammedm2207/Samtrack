@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: samtrack
+    runtime: node
+    plan: starter            # persistent disks require a paid plan
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: DEVICE_API_TOKEN
+        generateValue: true  # copy this value from the Render dashboard into your GPS firmware
+      - key: ADMIN_PIN
+        sync: false          # optional, set in the dashboard
+      - key: DB_PATH
+        value: /var/data/samtrack.db
+    disk:
+      name: samtrack-data
+      mountPath: /var/data
+      sizeGB: 1
