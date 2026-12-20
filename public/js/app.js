@@ -23,6 +23,8 @@ const ICONS = {
   sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
   locate: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>',
   expand: '<path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M16 21h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>',
+  chart: '<path d="M3 3v18h18"/><path d="M7 16l4-5 4 3 5-7"/>',
+  logout: '<path d="M10 17l5-5-5-5M15 12H3M14 3h7v18h-7"/>',
 };
 $$('[data-icon]').forEach((el) => {
   el.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[el.dataset.icon]}</svg>`;
@@ -31,14 +33,8 @@ $$('[data-icon]').forEach((el) => {
 // ---------- API ----------
 async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json' };
-  const pin = sessionStorage.getItem('pin');
-  if (pin) headers['X-Admin-Pin'] = pin;
   const r = await fetch('/api' + path, { ...opts, headers });
-  if (r.status === 401 && opts.method) { // write needs the admin PIN
-    sessionStorage.removeItem('pin');
-    const p = prompt('Enter the admin PIN to make changes:');
-    if (p) { sessionStorage.setItem('pin', p); return api(path, opts); }
-  }
+  if (r.status === 401) { location.replace('/login.html'); throw new Error('Authentication required'); }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
@@ -110,6 +106,11 @@ function go(p) {
   if (p === 'history') loadTrips();
   if (p === 'alerts' || p === 'speed') loadAlerts();
   if (p === 'geofence') loadFences();
+  if (p === 'analytics') loadAnalytics();
+  const titles = { overview:'Overview', live:'Live Tracking', history:'Trip History', speed:'Speed Monitoring', geofence:'Geofence Management', alerts:'Notifications', device:'Device Health', analytics:'Analytics', settings:'Settings' };
+  $('#pageTitle').textContent = titles[p] || p;
+  $('#notificationBtn').onclick = () => go('alerts');
+  $('#logoutBtn').onclick = async () => { try { await api('/auth/logout', { method:'POST' }); } finally { location.replace('/login.html'); } };
   render();
 }
 $('#nav').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) go(b.dataset.page); });
@@ -118,7 +119,8 @@ $('#scrim').onclick = () => document.body.classList.remove('menu-open');
 
 // ---------- Rendering ----------
 const CARDS = [
-  ['speed', 'Current speed', 'main'], ['max', 'Maximum speed'], ['avg', 'Average speed (moving)'], ['dist', 'Total distance'],
+  ['bike', 'Bike status', 'main'], ['speed', 'Current speed'], ['dist', 'Total distance'], ['battery', 'Device battery'],
+  ['max', 'Maximum speed'], ['avg', 'Average speed (moving)'],
   ['signal', 'GPS signal'], ['acc', 'GPS accuracy'], ['sats', 'Satellites'], ['lat', 'Latitude'], ['lng', 'Longitude'],
   ['upd', 'Last GPS update'], ['conn', 'Device connectivity'],
 ];
@@ -162,6 +164,8 @@ function render() {
   setCard('upd', loc ? tOnly(loc.timestamp) : '--', '', loc ? dOnly(loc.timestamp) : '');
   setCard('conn', { connected: 'Online', no_gps: 'Online', disconnected: 'Offline', waiting: 'Waiting' }[st], '', status.ageSec != null ? `Last data ${ago(status.ageSec)}` : '');
   $('#coords').textContent = loc ? `Lat ${loc.latitude.toFixed(6)} · Lng ${loc.longitude.toFixed(6)}` : 'Lat -- · Lng --';
+  setCard('bike', { waiting:'Waiting', connected:'Connected', no_gps:'GPS unavailable', disconnected:'Disconnected' }[st], '', loc ? 'Last valid position available' : 'Waiting for real GPS data');
+  setCard('battery', loc?.battery != null ? fix(loc.battery, 0) : '--', loc?.battery != null ? '%' : '', loc?.battery != null ? 'Reported by device' : 'Not supplied by hardware');
 
   if (page === 'speed') renderSpeed(over, sp);
   if (page === 'device') renderDevice();
@@ -195,6 +199,7 @@ function renderDevice() {
     ['Last valid longitude', loc ? loc.longitude.toFixed(6) : '--'],
     ['GPS accuracy', loc?.accuracy != null ? loc.accuracy + ' m' : '--'],
     ['Satellites', loc?.satellites ?? '--'],
+    ['Battery', loc?.battery != null ? loc.battery + ' %' : 'Unavailable'],
     ['Offline timeout', settings.offline_timeout_sec + ' s'],
   ];
   $('#deviceKv').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
@@ -203,12 +208,17 @@ function renderDevice() {
 const ALERT_NAMES = { overspeed: 'Overspeed detected', gps_lost: 'GPS signal lost', gps_restored: 'GPS signal restored', device_disconnected: 'Device disconnected',
   device_reconnected: 'Device reconnected', geofence_enter: 'Entered geofence', geofence_exit: 'Exited geofence' };
 function renderAlerts() {
-  $('#alertRows').innerHTML = alerts.length ? alerts.map((a) => `<tr><td>${ALERT_NAMES[a.type] || esc(a.type)}</td><td>${dOnly(a.ts)}</td><td>${tOnly(a.ts)}</td><td class="wrap">${esc(a.description)}</td><td><span class="sev ${esc(a.severity)}">${esc(a.severity)}</span></td></tr>`).join('') : '<tr><td colspan="5" class="empty">No alerts yet.</td></tr>';
+  $('#alertRows').innerHTML = alerts.length ? alerts.map((a) => `<tr><td>${a.read_at ? '<span class="sev info">READ</span>' : '<span class="sev warning">UNREAD</span>'}</td><td>${ALERT_NAMES[a.type] || esc(a.type)}</td><td>${dOnly(a.ts)}</td><td>${tOnly(a.ts)}</td><td class="wrap">${esc(a.description)}</td></tr>`).join('') : '<tr><td colspan="5" class="empty">No notifications yet.</td></tr>';
+  const unread = alerts.filter((a) => !a.read_at).length;
+  $('#notificationDot').hidden = unread === 0;
+  $('#alertBadge').hidden = unread === 0;
+  $('#alertBadge').textContent = String(unread);
   if (page === 'speed') render();
 }
 
 // ---------- Data loaders ----------
 async function loadAlerts() { alerts = await api('/alerts?limit=200'); renderAlerts(); }
+$('#markRead')?.addEventListener('click', async () => { await api('/alerts/read', { method:'POST' }); await loadAlerts(); });
 async function loadTrail() {
   const pts = await api('/history?trip=latest&limit=5000');
   trail.setLatLngs(pts.map((p) => [p.latitude, p.longitude]));
@@ -306,6 +316,30 @@ $('#sSave').onclick = async () => {
 };
 $('#nav [data-page=settings]').addEventListener('click', fillSettings);
 
+$('#passwordSave').onclick = async () => {
+  try {
+    await api('/auth/password', { method:'PUT', body:JSON.stringify({ currentPassword:$('#oldPassword').value, newPassword:$('#newPassword').value }) });
+    $('#passwordMsg').textContent = 'Password changed. Please sign in again.';
+    setTimeout(() => location.replace('/login.html'), 800);
+  } catch (e) { $('#passwordMsg').textContent = 'Not changed: ' + e.message; }
+};
+
+async function loadAnalytics() {
+  const trips = await api('/trips?limit=200');
+  const now = Date.now();
+  const sumSince = (ms) => trips.filter((t) => Date.parse(t.end) >= now - ms).reduce((n,t) => n + (t.distanceM || 0), 0) / 1000;
+  const total = trips.reduce((n,t) => n + (t.distanceM || 0), 0) / 1000;
+  $('#aDaily').innerHTML = fix(sumSince(24*60*60*1000),2) + '<em>km</em>';
+  $('#aWeekly').innerHTML = fix(sumSince(7*24*60*60*1000),2) + '<em>km</em>';
+  $('#aMonthly').innerHTML = fix(sumSince(30*24*60*60*1000),2) + '<em>km</em>';
+  $('#aTrips').textContent = trips.length;
+  $('#aAverage').innerHTML = fix(trips.length ? total/trips.length : null,2) + '<em>km</em>';
+  $('#aMax').innerHTML = fix(trips.length ? Math.max(...trips.map((t) => t.maxSpeed || 0)) : null,0) + '<em>km/h</em>';
+  const latest = trips.slice(0,10).reverse();
+  const max = Math.max(...latest.map((t) => t.distanceM/1000),1);
+  $('#analyticsChart').innerHTML = latest.length ? latest.map((t) => `<div class="analytics-bar" style="height:${Math.max(6,(t.distanceM/1000)/max*180)}px"><span>${fix(t.distanceM/1000,1)}</span></div>`).join('') : '<span class="note">No recorded trip data yet.</span>';
+}
+
 // ---------- Clock ----------
 setInterval(() => {
   const n = new Date();
@@ -316,6 +350,7 @@ setInterval(() => {
 
 // ---------- Start ----------
 const start = location.hash.slice(1);
-go(['overview', 'live', 'history', 'speed', 'geofence', 'alerts', 'device', 'settings'].includes(start) ? start : 'overview');
+go(['overview', 'live', 'history', 'speed', 'geofence', 'alerts', 'device', 'analytics', 'settings'].includes(start) ? start : 'overview');
+api('/auth/me').then((me) => { $('#adminName').textContent = me.username; $('#profileName').value = me.username; }).catch(() => location.replace('/login.html'));
 loadAll().catch((e) => { $('#banner').hidden = false; $('#banner').className = 'banner link'; $('#banner').textContent = 'Could not load data: ' + e.message; }).finally(connect);
 })();

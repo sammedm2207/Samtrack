@@ -17,7 +17,7 @@ it does not depend on Wi-Fi, a hotspot, Bluetooth or your phone.
 ```bash
 npm install
 cp .env.example .env          # then edit DEVICE_API_TOKEN (e.g. openssl rand -hex 32)
-npm run dev                   # needs Node 20.6+; or: DEVICE_API_TOKEN=yourtoken npm start
+npm run dev                   # set DEVICE_API_TOKEN, ADMIN_USERNAME and ADMIN_PASSWORD in .env
 ```
 Open http://localhost:3000. Health check: `curl http://localhost:3000/api/health`
 
@@ -33,7 +33,8 @@ curl -X POST http://localhost:3000/api/device/location \
 |---|---|---|
 | `DEVICE_API_TOKEN` | **Yes** | Secret the hardware sends. Without it, device submissions are refused (503). Never put it in browser code. |
 | `DB_PATH` | Production | SQLite file path. On Render use `/var/data/samtrack.db` (persistent disk). Default `./data/samtrack.db`. |
-| `ADMIN_PIN` | Recommended | Viewing needs no login. If set, changing settings or geofences asks for this PIN. If unset, anyone with the URL can change them. |
+| `ADMIN_USERNAME` | **Yes** | Single administrator username. Used only on initial account setup. |
+| `ADMIN_PASSWORD` | **Yes** | Initial administrator password. At least 12 characters is recommended. It is hashed with scrypt and never stored in plaintext. |
 | `DEVICE_ID` | Optional | Only accept this device ID (e.g. `SAMTRACK001`). |
 | `CORS_ORIGIN` | Optional | Allow another website origin to read the API. Not needed when this app serves the dashboard. |
 | `PORT` | Auto | Set by Render. |
@@ -53,8 +54,8 @@ git push -u origin main
 1. Push the repo to GitHub.
 2. Render → **New → Blueprint** → select the repo. `render.yaml` creates the web service, a 1 GB persistent disk at `/var/data`, and generates `DEVICE_API_TOKEN`.
    (Persistent disks need a paid instance type; without a disk the database is wiped on every deploy.)
-3. Open the service → **Environment**: copy `DEVICE_API_TOKEN` into your firmware and add `ADMIN_PIN`.
-4. Open `https://YOUR-SERVICE.onrender.com`. The dashboard is public; `/api/health` is the health check.
+3. Open the service → **Environment**: copy `DEVICE_API_TOKEN` into your firmware and set `ADMIN_USERNAME` and `ADMIN_PASSWORD`.
+4. Open `https://YOUR-SERVICE.onrender.com`. The dashboard requires the secure administrator login; `/api/health` is the public health check.
 
 ## Hardware API
 `POST /api/device/location` with header `Authorization: Bearer <DEVICE_API_TOKEN>` (or `X-Device-Token`) and a JSON body:
@@ -66,6 +67,7 @@ git push -u origin main
 | `speed` | no | **km/h**, 0–400 (TinyGPS++ `gps.speed.kmph()`) |
 | `altitude` (m), `accuracy` (m), `satellites` | no | |
 | `timestamp` | no | ISO 8601 UTC from the GPS; defaults to server time. Must be newer than the last stored point (otherwise 409) |
+| `battery` | no | Device battery percentage, 0–100. Leave omitted when unavailable; it is never simulated |
 
 - **No GPS fix?** Send only `{"deviceId":"SAMTRACK001"}` as a heartbeat. The server replies 202, shows "GPS signal unavailable" and raises one *GPS signal lost* alert; nothing is stored as a location.
 - Send every 3–10 s while moving (limit 120 requests/min). Use HTTPS (Render provides it); your modem (e.g. SIM7600) must support TLS.

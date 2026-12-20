@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in - SAMTRACK</title>
+  <meta name="theme-color" content="#05070D">
+  <link rel="icon" href="/images/samtrack-logo.png">
+  <link rel="stylesheet" href="/css/login.css">
+</head>
+<body>
+  <div class="glow glow-one"></div><div class="glow glow-two"></div>
+  <main class="login-shell">
+    <section class="brand-panel">
+      <div class="brand-lockup">
+        <img src="/images/samtrack-logo.png" alt="SAMTRACK">
+        <div><strong>SAMTRACK</strong><span>MOTORCYCLE GPS SECURITY</span></div>
+      </div>
+      <div class="brand-copy">
+        <p class="eyebrow">PREMIUM GPS CONTROL</p>
+        <h1>Your Ride.<br><span>Your Security.</span><br>Your Control.</h1>
+        <p>Intelligent motorcycle tracking and protection.</p>
+      </div>
+      <div class="security-line"><span></span> Secure administrator access</div>
+    </section>
+    <section class="form-panel">
+      <form class="login-card" id="loginForm">
+        <div class="mobile-logo"><img src="/images/samtrack-logo.png" alt="SAMTRACK"></div>
+        <p class="eyebrow">ADMINISTRATOR</p>
+        <h2>Welcome back</h2>
+        <p class="intro">Sign in to access your motorcycle control centre.</p>
+        <label>Username<input id="username" name="username" autocomplete="username" required></label>
+        <label>Password
+          <div class="password-wrap"><input id="password" name="password" type="password" autocomplete="current-password" required><button type="button" id="togglePassword" aria-label="Show password">SHOW</button></div>
+        </label>
+        <label class="remember"><input id="remember" type="checkbox"><span>Remember me</span></label>
+        <button class="sign-in" id="signIn" type="submit"><span>Sign In</span><span class="loader" hidden></span></button>
+        <p class="error" id="loginError" hidden></p>
+        <div class="security"><span class="lock-dot"></span> Protected by secure session authentication</div>
+      </form>
+    </section>
+  </main>
+  <script src="/js/login.js"></script>
+</body>
+</html>

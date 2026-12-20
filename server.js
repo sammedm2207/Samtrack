@@ -9,10 +9,14 @@ const Database = require('better-sqlite3');
 // ---------- Config (all from environment) ----------
 const PORT = process.env.PORT || 3000;
 const DEVICE_TOKEN = process.env.DEVICE_API_TOKEN || '';
-const ADMIN_PIN = process.env.ADMIN_PIN || '';          // optional: protects settings/geofence changes
 const DEVICE_ID = process.env.DEVICE_ID || '';          // optional: only accept this device ID
 const CORS_ORIGIN = process.env.CORS_ORIGIN || '';      // optional: allow another origin to read the API
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'samtrack.db');
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME || '';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const SESSION_COOKIE = 'samtrack_session';
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const OVERSPEED_COOLDOWN_MS = 60 * 1000;
 const FRESH_MS = 2 * 60 * 1000;                         // only raise live alerts for fresh GPS points
 
@@ -37,6 +41,26 @@ CREATE TABLE IF NOT EXISTS geofences (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL, radius REAL NOT NULL, inside INTEGER);
 `);
 
+const locationColumns = db.prepare('PRAGMA table_info(locations)').all().map((c) => c.name);
+if (!locationColumns.includes('battery')) db.exec('ALTER TABLE locations ADD COLUMN battery REAL');
+const alertColumns = db.prepare('PRAGMA table_info(alerts)').all().map((c) => c.name);
+if (!alertColumns.includes('read_at')) db.exec('ALTER TABLE alerts ADD COLUMN read_at TEXT');
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS administrators (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  id_hash TEXT PRIMARY KEY,
+  expires_at INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+`);
+
 const DEFAULTS = { bike_name: 'MY BIKE', speed_limit: 60, offline_timeout_sec: 120, trip_gap_min: 10 };
 const RULES = { // numeric ranges for settings
   speed_limit: [5, 300], offline_timeout_sec: [30, 3600], trip_gap_min: [1, 720],
@@ -59,6 +83,51 @@ const safeEq = (a, b) => crypto.timingSafeEqual(sha(a), sha(b));
 const num = (v) => (typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
 const isNil = (v) => v === undefined || v === null;
 
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPassword(password, encoded) {
+  const parts = String(encoded || '').split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const expected = Buffer.from(parts[2], 'hex');
+  const actual = crypto.scryptSync(password, parts[1], 64);
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+const existingAdmin = db.prepare('SELECT id FROM administrators WHERE id=1').get();
+if (!existingAdmin && ADMIN_USERNAME && ADMIN_PASSWORD) {
+  if (ADMIN_USERNAME.length > 80) throw new Error('ADMIN_USERNAME must be 80 characters or fewer');
+  db.prepare('INSERT INTO administrators(id,username,password_hash,updated_at) VALUES(1,?,?,?)')
+    .run(ADMIN_USERNAME, hashPassword(ADMIN_PASSWORD), iso());
+  console.log('Created initial SAMTRACK administrator account.');
+} else if (!existingAdmin) {
+  console.warn('WARNING: ADMIN_USERNAME and ADMIN_PASSWORD are not set. Dashboard login is unavailable until they are configured.');
+}
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function clearExpiredSessions() {
+  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now());
+}
+
+function currentSession(req) {
+  clearExpiredSessions();
+  const token = parseCookies(req)[SESSION_COOKIE];
+  if (!token) return null;
+  const idHash = crypto.createHash('sha256').update(token).digest('hex');
+  return db.prepare('SELECT id_hash, expires_at FROM sessions WHERE id_hash=?').get(idHash) || null;
+}
+
 function haversine(lat1, lng1, lat2, lng2) { // meters
   const R = 6371000, rad = Math.PI / 180;
   const dLat = (lat2 - lat1) * rad, dLng = (lng2 - lng1) * rad;
@@ -68,12 +137,12 @@ function haversine(lat1, lng1, lat2, lng2) { // meters
 
 const toApi = (r) => r && ({
   id: r.id, deviceId: r.device_id, latitude: r.lat, longitude: r.lng, speed: r.speed, altitude: r.altitude,
-  accuracy: r.accuracy, satellites: r.satellites, timestamp: r.ts, receivedAt: r.received_at, tripId: r.trip_id,
+  accuracy: r.accuracy, satellites: r.satellites, battery: r.battery, timestamp: r.ts, receivedAt: r.received_at, tripId: r.trip_id,
 });
 
 // ---------- Live state ----------
 const lastLoc = () => db.prepare('SELECT * FROM locations ORDER BY id DESC LIMIT 1').get();
-const state = { lastComm: null, gpsLost: false, offlineFlagged: false, overspeed: false, lastOver: 0, lastKey: null, deviceId: null };
+const state = { lastComm: null, gpsLost: false, offlineFlagged: false, overspeed: false, lastOver: 0, lastBatteryLow: 0, lastKey: null, deviceId: null };
 {
   const l = lastLoc();
   if (l) {
@@ -151,7 +220,14 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '10kb' }));
 app.use('/api', rateLimit({ windowMs: 60000, limit: 300, standardHeaders: true, legacyHeaders: false, skip: (r) => r.path === '/events' }));
 const deviceLimiter = rateLimit({ windowMs: 60000, limit: 120, standardHeaders: true, legacyHeaders: false });
-app.use(express.static(path.join(__dirname, 'public')));
+
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 8,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many login attempts. Try again later.' },
+});
 
 const bad = (res, msg, code = 400) => res.status(code).json({ error: msg });
 
@@ -163,13 +239,66 @@ function deviceAuth(req, res, next) {
   next();
 }
 function adminAuth(req, res, next) {
-  if (!ADMIN_PIN || safeEq(req.get('x-admin-pin') || '', ADMIN_PIN)) return next();
-  bad(res, 'Admin PIN required', 401);
+  if (!currentSession(req)) return bad(res, 'Authentication required', 401);
+  next();
 }
 
+app.post('/api/auth/login', loginLimiter, (req, res) => {
+  const username = typeof req.body?.username === 'string' ? req.body.username : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!ADMIN_USERNAME && !db.prepare('SELECT id FROM administrators WHERE id=1').get()) {
+    return bad(res, 'Administrator is not configured', 503);
+  }
+  const admin = db.prepare('SELECT * FROM administrators WHERE id=1').get();
+  const usernameOk = !!admin && safeEq(username, admin.username);
+  const passwordOk = !!admin && verifyPassword(password, admin.password_hash);
+  if (!usernameOk || !passwordOk) return bad(res, 'Invalid username or password', 401);
+
+  const token = crypto.randomBytes(32).toString('hex');
+  const ttl = req.body?.remember ? REMEMBER_TTL_MS : SESSION_TTL_MS;
+  db.prepare('INSERT INTO sessions(id_hash,expires_at,created_at) VALUES(?,?,?)')
+    .run(crypto.createHash('sha256').update(token).digest('hex'), Date.now() + ttl, iso());
+  const secure = process.env.NODE_ENV === 'production';
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(ttl / 1000)}${secure ? '; Secure' : ''}`);
+  res.json({ ok: true, username: admin.username });
+});
+
+app.post('/api/auth/logout', adminAuth, (req, res) => {
+  const token = parseCookies(req)[SESSION_COOKIE];
+  if (token) db.prepare('DELETE FROM sessions WHERE id_hash=?').run(crypto.createHash('sha256').update(token).digest('hex'));
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', adminAuth, (req, res) => {
+  const admin = db.prepare('SELECT username,updated_at FROM administrators WHERE id=1').get();
+  res.json({ authenticated: true, username: admin?.username || '', passwordUpdatedAt: admin?.updated_at || null });
+});
+
+app.put('/api/auth/password', adminAuth, (req, res) => {
+  const current = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const next = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  const admin = db.prepare('SELECT * FROM administrators WHERE id=1').get();
+  if (!admin || !verifyPassword(current, admin.password_hash)) return bad(res, 'Current password is incorrect', 401);
+  if (next.length < 12) return bad(res, 'New password must be at least 12 characters', 400);
+  db.prepare('UPDATE administrators SET password_hash=?,updated_at=? WHERE id=1').run(hashPassword(next), iso());
+  db.exec('DELETE FROM sessions');
+  res.json({ ok: true, passwordChanged: true });
+});
+
+app.get('/', (req, res) => {
+  if (!currentSession(req)) return res.redirect('/login.html');
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+app.get('/login.html', (req, res) => {
+  if (currentSession(req)) return res.redirect('/');
+  res.sendFile(path.join(__dirname, 'public', 'login.html'));
+});
+app.use(express.static(path.join(__dirname, 'public')));
+
 // ---------- Device ingest ----------
-const insLoc = db.prepare(`INSERT INTO locations(device_id,lat,lng,speed,altitude,accuracy,satellites,ts,received_at,seg_m,trip_id)
-  VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
+const insLoc = db.prepare(`INSERT INTO locations(device_id,lat,lng,speed,altitude,accuracy,satellites,ts,received_at,seg_m,trip_id,battery)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`);
 
 function optNum(v, min, max, name) { // returns [value, error]
   if (isNil(v)) return [null, null];
@@ -203,7 +332,8 @@ app.post('/api/device/location', deviceLimiter, deviceAuth, (req, res) => {
   const [altitude, e2] = optNum(b.altitude, -500, 10000, 'altitude');
   const [accuracy, e3] = optNum(b.accuracy, 0, 10000, 'accuracy');
   const [sats, e4] = optNum(b.satellites, 0, 64, 'satellites');
-  if (e1 || e2 || e3 || e4) return bad(res, e1 || e2 || e3 || e4);
+  const [battery, e5] = optNum(b.battery, 0, 100, 'battery');
+  if (e1 || e2 || e3 || e4 || e5) return bad(res, e1 || e2 || e3 || e4 || e5);
 
   let tsMs = now.getTime();
   if (!isNil(b.timestamp)) {
@@ -221,7 +351,7 @@ app.post('/api/device/location', deviceLimiter, deviceAuth, (req, res) => {
   let seg = newTrip ? 0 : haversine(prev.lat, prev.lng, lat, lng);
   if (seg < 2) seg = 0; // ignore GPS jitter
 
-  const id = insLoc.run(b.deviceId, lat, lng, speed, altitude, accuracy, isNil(sats) ? null : Math.round(sats), ts, iso(now), seg, tripId).lastInsertRowid;
+  const id = insLoc.run(b.deviceId, lat, lng, speed, altitude, accuracy, isNil(sats) ? null : Math.round(sats), ts, iso(now), seg, tripId, battery).lastInsertRowid;
   state.deviceId = b.deviceId;
   touch(now);
   if (state.gpsLost) { state.gpsLost = false; addAlert('gps_restored', 'info', 'GPS signal restored.'); }
@@ -235,6 +365,11 @@ app.post('/api/device/location', deviceLimiter, deviceAuth, (req, res) => {
     }
     state.overspeed = true;
   } else state.overspeed = false;
+
+  if (battery !== null && battery < 20 && fresh && now.getTime() - state.lastBatteryLow > 60 * 60 * 1000) {
+    state.lastBatteryLow = now.getTime();
+    addAlert('battery_low', 'warning', `Device battery is low (${battery.toFixed(0)}%).`, ts);
+  }
 
   // Geofences: alert only when inside/outside state changes.
   for (const g of db.prepare('SELECT * FROM geofences').all()) {
@@ -258,9 +393,9 @@ app.get('/api/health', (req, res) => {
   res.json({ ok: true, uptimeSec: Math.round(process.uptime()), deviceTokenConfigured: !!DEVICE_TOKEN, device: status().state });
 });
 
-app.get('/api/location', (req, res) => res.json({ location: toApi(lastLoc()) || null, status: status(), stats: stats() }));
-app.get('/api/stats', (req, res) => res.json(stats()));
-app.get('/api/settings', (req, res) => res.json({ ...getSettings(), adminProtected: !!ADMIN_PIN }));
+app.get('/api/location', adminAuth, (req, res) => res.json({ location: toApi(lastLoc()) || null, status: status(), stats: stats() }));
+app.get('/api/stats', adminAuth, (req, res) => res.json(stats()));
+app.get('/api/settings', adminAuth, (req, res) => res.json(getSettings()));
 
 function parseRange(q) {
   const out = {};
@@ -282,17 +417,17 @@ function queryPoints(q, defLimit, maxLimit) {
   return db.prepare(sql).all(...args).reverse();
 }
 
-app.get('/api/history', (req, res) => res.json(queryPoints(req.query, 5000, 20000).map(toApi)));
+app.get('/api/history', adminAuth, (req, res) => res.json(queryPoints(req.query, 5000, 20000).map(toApi)));
 
-app.get('/api/history.csv', (req, res) => {
+app.get('/api/history.csv', adminAuth, (req, res) => {
   const rows = queryPoints(req.query, 100000, 100000);
-  const head = 'trip_id,timestamp_utc,latitude,longitude,speed_kmh,altitude_m,accuracy_m,satellites\n';
-  const body = rows.map((r) => [r.trip_id, r.ts, r.lat, r.lng, r.speed ?? '', r.altitude ?? '', r.accuracy ?? '', r.satellites ?? ''].join(',')).join('\n');
+  const head = 'trip_id,timestamp_utc,latitude,longitude,speed_kmh,altitude_m,accuracy_m,satellites,battery_percent\n';
+  const body = rows.map((r) => [r.trip_id, r.ts, r.lat, r.lng, r.speed ?? '', r.altitude ?? '', r.accuracy ?? '', r.satellites ?? '', r.battery ?? ''].join(',')).join('\n');
   res.set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="samtrack-history.csv"' });
   res.send(head + body + (body ? '\n' : ''));
 });
 
-app.get('/api/trips', (req, res) => {
+app.get('/api/trips', adminAuth, (req, res) => {
   const { from, to } = parseRange(req.query);
   const where = [], args = [];
   if (from) { where.push('ts >= ?'); args.push(from); }
@@ -308,7 +443,7 @@ app.get('/api/trips', (req, res) => {
   res.json(trips);
 });
 
-app.get('/api/alerts', (req, res) => {
+app.get('/api/alerts', adminAuth, (req, res) => {
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
   const rows = req.query.type
     ? db.prepare('SELECT * FROM alerts WHERE type=? ORDER BY id DESC LIMIT ?').all(String(req.query.type), limit)
@@ -316,7 +451,17 @@ app.get('/api/alerts', (req, res) => {
   res.json(rows);
 });
 
-app.get('/api/events', (req, res) => {
+app.post('/api/alerts/read', adminAuth, (req, res) => {
+  db.prepare('UPDATE alerts SET read_at=? WHERE read_at IS NULL').run(iso());
+  res.json({ ok: true });
+});
+
+app.post('/api/alerts/:id/read', adminAuth, (req, res) => {
+  db.prepare('UPDATE alerts SET read_at=? WHERE id=?').run(iso(), +req.params.id);
+  res.json({ ok: true });
+});
+
+app.get('/api/events', adminAuth, (req, res) => {
   if (clients.size >= 100) return bad(res, 'Too many live connections', 503);
   res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
   res.flushHeaders();
@@ -342,10 +487,10 @@ app.put('/api/settings', adminAuth, (req, res) => {
     }
   }
   for (const [k, v] of Object.entries(changes)) upd.run(k, String(v));
-  res.json({ ...getSettings(), adminProtected: !!ADMIN_PIN });
+  res.json(getSettings());
 });
 
-app.get('/api/geofences', (req, res) => res.json(db.prepare('SELECT id,name,lat latitude,lng longitude,radius,inside FROM geofences ORDER BY id').all()));
+app.get('/api/geofences', adminAuth, (req, res) => res.json(db.prepare('SELECT id,name,lat latitude,lng longitude,radius,inside FROM geofences ORDER BY id').all()));
 
 app.post('/api/geofences', adminAuth, (req, res) => {
   const b = req.body || {};
